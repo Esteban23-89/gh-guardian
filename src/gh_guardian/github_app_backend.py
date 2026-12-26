@@ -1,6 +1,5 @@
-"""gh-guardian 0.2.0. El buzón valida la identidad y entrega un despacho temporal."""
+"""El buzón valida la identidad y entrega un despacho temporal."""
 import base64
-import http.client
 import json
 import os
 from pathlib import Path
@@ -12,13 +11,14 @@ import time
 from urllib.parse import urlencode
 from uuid import uuid4
 
-VERSION = "0.2.0"
+from . import VERSION
+from .core import SECRET
+
 API = "https://api.github.com"
 BRANCH = re.compile(r"refs/heads/cc/[a-z0-9][a-z0-9-]{0,62}", re.ASCII)
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", re.ASCII)
 SHA = re.compile(r"[0-9a-f]{40}")
 PATH = re.compile(r"(?![.-]?$)(?!-|\.git)[A-Za-z0-9_.-]{1,255}", re.I | re.ASCII)
-SECRET = re.compile(rb"gh[pousr]_|github_pat_|-----BEGIN [A-Z ]*PRIVATE KEY", re.I)
 FIELDS = {"read_ref": set(), "push_commit": {"expected_head", "path", "content_b64", "message"},
           "open_pr": {"expected_head", "title", "body"}}
 PERMS = {"read_ref": {"contents": "read"}, "push_commit": {"contents": "write"},
@@ -99,7 +99,7 @@ def sign_rs256_jwt(app_id, private_key_path, *, now=None, timeout=5):
             os.close(fd)
         try:
             st = os.fstat(key)
-            require(stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600
+            require(stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) in (0o400, 0o600)
                     and st.st_uid == os.geteuid() and st.st_nlink == 1, "clave_invalida")
             proc = subprocess.run(
                 ["/usr/bin/openssl", "dgst", "-sha256", "-sign", f"/dev/fd/{key}"],
@@ -113,25 +113,11 @@ def sign_rs256_jwt(app_id, private_key_path, *, now=None, timeout=5):
         raise GitHubAppError("firma_fallida") from None
 
 
-def _http_worker():
-    # HTTPSConnection directo, sin proxies ni seguimiento de redirecciones.
-    method, path, headers, body, timeout = json.load(sys.stdin)
-    conn = http.client.HTTPSConnection("api.github.com", timeout=timeout)
-    try:
-        conn.request(method, path, None if body is None else json.dumps(body), headers)
-        response = conn.getresponse()
-        raw = response.read(131073)
-        require(len(raw) <= 131072 and not 300 <= response.status < 400)
-        json.dump([response.status, json.loads(raw) if raw else {}], sys.stdout)
-    finally:
-        conn.close()
-
-
 def default_http_json(method, url, headers, body, timeout):
     # El proceso limita también DNS y lecturas parciales sucesivas.
     require(url.startswith(API + "/"))
     payload = json.dumps([method, url[len(API):], headers, body, timeout]).encode()
-    proc = subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--http"],
+    proc = subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).with_name("http_worker.py"))],
                           input=payload, env={}, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, check=True, timeout=timeout)
     return json.loads(proc.stdout)
@@ -158,7 +144,8 @@ class GitHubAppScopedWriteBackend:
 
     def __init__(self, *, app_id, installation_id, private_key_path, audit,
                  http_json=default_http_json, signer=sign_rs256_jwt,
-                 clock=time.time, monotonic=time.monotonic):
+                 clock=time.time, monotonic=time.monotonic, allow_same_uid=False):
+        self.allow_same_uid = allow_same_uid
         require(re.fullmatch("[0-9]+", str(app_id)) and type(installation_id) is int
                 and installation_id > 0 and callable(audit), "configuracion_invalida")
         self.app_id, self.installation = str(app_id), installation_id
@@ -166,8 +153,16 @@ class GitHubAppScopedWriteBackend:
         self.http, self.sign = http_json, signer
         self.clock, self.monotonic = clock, monotonic
 
-    @staticmethod
-    def validate_grant(scope, grants):
+    def validate_service(self, group_clients):
+        if not self.allow_same_uid and (not group_clients or os.geteuid() == 0):
+            raise ValueError("github-app requiere usuario dedicado y --group-clients")
+
+    def permits_uid(self, uid):
+        return uid != 0 and (self.allow_same_uid or uid != os.geteuid())
+
+    def validate_grant(self, scope, grants):
+        if not all(self.permits_uid(uid) for uid in grants):
+            raise ValueError("uid_no_aislado")
         try:
             validate_scope(scope)
             if any("open_pr" in actions for actions in grants.values()):
@@ -207,6 +202,11 @@ class GitHubAppScopedWriteBackend:
                 valid = engine.finish_dispatch(ticket)
             except Exception:
                 valid = False
+            if event is not None and event.get("revoked") is False:
+                event["warning"] = "revocacion_no_confirmada"
+                code += "_revocacion_no_confirmada"
+                if result is not None:
+                    result["warning"] = event["warning"]
             if event is not None:
                 try:
                     self.audit(dict(event, phase="resultado", time=self.clock(), result=code,
@@ -216,8 +216,11 @@ class GitHubAppScopedWriteBackend:
         if audit_failed:
             return False, "auditoria_final_fallida", None
         if not valid:
-            return False, "permiso_perdido_en_vuelo", None
-        if result is not None and self.monotonic() >= deadline:
+            reason = "permiso_perdido_en_vuelo"
+            if event and event.get("revoked") is False:
+                reason += "_revocacion_no_confirmada"
+            return False, reason, None
+        if result is not None and event.get("revoked") is not False and self.monotonic() >= deadline:
             return False, "plazo_agotado", None
         return result is not None, code, result
 
@@ -235,6 +238,8 @@ class GitHubAppScopedWriteBackend:
             if not cleanup:
                 require(authorized(), "permiso_perdido_en_vuelo")
             timeout = budget(cleanup)
+            if cleanup and event["delete_attempts"] == 1:
+                timeout /= 2
             headers = {"Authorization": "Bearer " + (jwt or token),
                        "User-Agent": "gh-guardian/" + VERSION, "Content-Type": "application/json",
                        "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
@@ -274,13 +279,16 @@ class GitHubAppScopedWriteBackend:
         finally:
             if isinstance(token, str) and re.fullmatch("[A-Za-z0-9_.~-]+", token):
                 event["revoked"] = False
-                try:
-                    status, _ = request("DELETE", "/installation/token")
-                    event["revoked"] = status == 204
-                except Exception:
-                    pass
+                for attempt in (1, 2):
+                    event["delete_attempts"] = attempt
+                    try:
+                        status, _ = request("DELETE", "/installation/token")
+                        if status == 204:
+                            event["revoked"] = True
+                            break
+                    except GitHubAppError:
+                        continue
                 token = None
-        budget(True)
         return result
 
     @staticmethod
@@ -353,7 +361,3 @@ class GitHubAppScopedWriteBackend:
         event.pop("pending", None)
         event["pr"] = pr["number"]
         return dict(result, sha=sha, number=pr["number"], reused=bool(rows))
-
-
-if __name__ == "__main__" and sys.argv[1:] == ["--http"]:
-    _http_worker()

@@ -10,15 +10,14 @@ import json
 import os
 from pathlib import Path
 import signal
-import sys
 import threading
 import time
 from typing import Any
 
-sys.path.insert(1, str(Path(__file__).resolve().parent.parent / "05"))
-from core import MAX_WINDOW_SECONDS, STATUS_ACTION, SimulatedGitHubBackend
-from github_app_backend import VERSION, GitHubAppScopedWriteBackend, audit_file
-from socket_mailbox import (
+from . import VERSION
+from .core import MAX_WINDOW_SECONDS, STATUS_ACTION, SimulatedGitHubBackend
+from .github_app_backend import GitHubAppScopedWriteBackend, audit_file
+from .socket_mailbox import (
     DEFAULT_IO_TIMEOUT,
     DEFAULT_MAX_CONNECTIONS,
     DEFAULT_MAX_PER_UID,
@@ -62,6 +61,7 @@ def _serve(args: argparse.Namespace) -> int:
         if not all((args.app_id, args.installation_id, args.key_path)):
             raise ValueError("faltan datos de la App")
         backend = GitHubAppScopedWriteBackend(
+            allow_same_uid=args.allow_same_uid,
             app_id=args.app_id, installation_id=args.installation_id,
             private_key_path=args.key_path, audit=audit_file(args.private_dir / "audit.jsonl"))
     service = GuardianService(
@@ -149,7 +149,7 @@ def _client(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="guardian_cli.py", description=__doc__)
+    parser = argparse.ArgumentParser(prog="gh-guardian", description=__doc__)
     parser.add_argument("--version", action="version", version=VERSION)
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -165,6 +165,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--max-per-uid", type=int, default=DEFAULT_MAX_PER_UID)
     serve.add_argument("--io-timeout", type=float, default=DEFAULT_IO_TIMEOUT)
     serve.add_argument("--backend", choices=("simulado", "github-app"), required=True)
+    serve.add_argument("--allow-same-uid", action="store_true", help="solo para pruebas aisladas")
     serve.add_argument("--app-id")
     serve.add_argument("--installation-id", type=int)
     serve.add_argument("--key-path", type=Path)

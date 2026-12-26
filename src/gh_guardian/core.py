@@ -1,6 +1,6 @@
 """Núcleo del guardián: política, almacén privado, instancia única y revocación.
 
-Solo biblioteca estándar de Python 3 en Linux. Sin dependencias de Command Center.
+Solo biblioteca estándar de Python 3 en Linux.
 """
 from __future__ import annotations
 
@@ -16,8 +16,8 @@ import stat
 import threading
 from typing import Any, Callable, Iterator, Protocol
 
+from . import VERSION
 
-VERSION = "0.1.0"
 STORE_SCHEMA = 1
 MAX_WINDOW_SECONDS = 86400
 MAX_MANDATES = 1000
@@ -46,7 +46,7 @@ FORBIDDEN_RESULT_KEYS = frozenset(
         "state_path",
     }
 )
-_SECRET_VALUE = re.compile(r"gh[pousr]_|github_pat_|-----BEGIN [A-Z ]*PRIVATE KEY")
+SECRET = re.compile(rb"(?:gh[pousr]_|github_pat_)[a-z0-9_]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY", re.I)
 _MANDATE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 
 
@@ -204,6 +204,11 @@ class SafeJsonStore:
                 raise ValueError("esquema desconocido")
             if not isinstance(data.get("mandates"), dict):
                 raise ValueError("estructura inválida")
+            retired = data.get("retired", [])
+            if not isinstance(retired, list) or not all(
+                isinstance(mid, str) and _MANDATE_ID.fullmatch(mid) for mid in retired
+            ):
+                raise ValueError("identificadores retirados inválidos")
             for record in data["mandates"].values():
                 _check_record(record)
         except (ValueError, RecursionError) as exc:
@@ -392,7 +397,7 @@ def sanitize_result(result: Any) -> dict[str, Any]:
         for item in items:
             if item is not None and type(item) not in (str, int, bool):
                 raise ValueError("valor no permitido en resultado")
-            if type(item) is str and _SECRET_VALUE.search(item):
+            if type(item) is str and SECRET.search(item.encode()):
                 raise ValueError("posible secreto en resultado")
         clean[key] = list(value) if isinstance(value, list) else value
     return clean
@@ -487,7 +492,8 @@ class GuardianPolicyEngine:
         not_after: int,
         uid_grants: dict[int, set[str] | frozenset[str]],
     ) -> None:
-        if type(mandate_id) is not str or not _MANDATE_ID.fullmatch(mandate_id):
+        if (type(mandate_id) is not str or not _MANDATE_ID.fullmatch(mandate_id)
+                or SECRET.search(mandate_id.encode())):
             raise ValueError("mandate_id inválido")
         if type(scope) is not ResourceScope or len(json.dumps(scope.to_dict())) > MAX_SCOPE_BYTES:
             raise ValueError("scope inválido")
@@ -510,9 +516,18 @@ class GuardianPolicyEngine:
 
         with self._mutex.admin():
             state = self._store.load()
-            if mandate_id in state["mandates"]:
+            retired = state.setdefault("retired", [])
+            if mandate_id in state["mandates"] or mandate_id in retired:
                 # También si está cerrado: un identificador revocado nunca revive.
                 raise ValueError("mandato duplicado")
+            # Conservar solo los identificadores para impedir reutilización.
+            now = self._now()
+            busy = {ticket.mandate_id for ticket in self._in_flight}
+            expired = {mid for mid, record in state["mandates"].items()
+                       if mid not in busy and now is not None and now >= record["not_after"]}
+            for mid in sorted(expired):
+                del state["mandates"][mid]
+                retired.append(mid)
             if len(state["mandates"]) >= MAX_MANDATES:
                 raise ValueError("almacén lleno")
             state["mandates"][mandate_id] = {
@@ -525,6 +540,7 @@ class GuardianPolicyEngine:
                 "revoked_uids": [],
             }
             self._store.save(state)
+            self._revoked = {key for key in self._revoked if key[0] not in expired}
 
     def revoke_mandate(self, mandate_id: str) -> int:
         """Cierra el mandato. Devuelve los despachos previos aún en curso."""

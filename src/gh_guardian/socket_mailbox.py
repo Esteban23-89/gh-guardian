@@ -20,7 +20,8 @@ import threading
 import time
 from typing import Any, Callable
 
-from core import (
+from .core import (
+    SECRET,
     ADMIN_OPS,
     OVERFLOW_UID,
     RESERVED_ACTIONS,
@@ -161,6 +162,7 @@ class _BoundedServer:
         io_timeout: float,
         peercred_provider: PeerProvider,
         only_uid: int | None = None,
+        audit=None,
     ) -> None:
         self._path = socket_path
         self._dir_fd = dir_fd
@@ -171,6 +173,7 @@ class _BoundedServer:
         self._io_timeout = io_timeout
         self._peercred = peercred_provider
         self._only_uid = only_uid
+        self._audit = audit
         self._active: dict[threading.Thread, tuple[int, socket.socket]] = {}
         self._active_lock = threading.Lock()
         self._stopping = threading.Event()
@@ -275,7 +278,7 @@ class _BoundedServer:
             self._refuse(conn, "credenciales_peer_invalidas")
             return
         if self._only_uid is not None and peer.uid != self._only_uid:
-            self._refuse(conn, "admin_uid_no_autorizado")
+            self._refuse(conn, "admin_uid_no_autorizado", peer.uid)
             return
         worker = threading.Thread(target=self._serve, args=(conn, peer), daemon=True)
         with self._active_lock:
@@ -284,22 +287,34 @@ class _BoundedServer:
             if admitted:
                 self._active[worker] = (peer.uid, conn)
         if not admitted:
-            self._refuse(conn, "saturado")
+            self._refuse(conn, "saturado", peer.uid)
             return
         try:
             worker.start()
         except RuntimeError:
             with self._active_lock:
                 del self._active[worker]
-            self._refuse(conn, "saturado")
+            self._refuse(conn, "saturado", peer.uid)
 
-    def _refuse(self, conn: socket.socket, decision: str) -> None:
+    def _refuse(self, conn: socket.socket, decision: str, uid=None) -> None:
         with conn:
+            if not self._record(uid, {}, decision):
+                decision = "auditoria_fallida"
             self._reply(conn, (False, decision, None))
+
+    def _record(self, uid, request, decision):
+        if self._audit is None:
+            return True
+        try:
+            self._audit(uid, request, decision, self._only_uid is not None)
+            return True
+        except Exception:
+            return False
 
     def _serve(self, conn: socket.socket, peer: PeerCredentials) -> None:
         try:
             with conn:
+                request = {}
                 try:
                     request = recv_frame(conn, total_timeout=self._io_timeout)
                 except FrameSizeError:
@@ -307,9 +322,13 @@ class _BoundedServer:
                 except ValueError:
                     reply = (False, "json_invalido", None)
                 except (EOFError, OSError):
+                    self._record(peer.uid, {}, "trama_incompleta")
                     return
                 else:
                     reply = self._guarded(peer, request)
+                if not reply[0] or reply[1] in ("concedido", "revocado"):
+                    if not self._record(peer.uid, request, reply[1]):
+                        reply = (False, "auditoria_final_fallida", None)
                 conn.settimeout(self._io_timeout)
                 self._reply(conn, reply)
         finally:
@@ -318,6 +337,9 @@ class _BoundedServer:
 
     def _guarded(self, peer: PeerCredentials, request: dict[str, Any]) -> Reply:
         try:
+            if self._only_uid is not None and request.get("op") == "grant":
+                if not self._record(peer.uid, request, "intento"):
+                    return False, "auditoria_fallida", None
             return self._handler(peer, request)
         except IsolationError:
             return False, "error_aislamiento", None
@@ -360,6 +382,8 @@ class _ClientHandler:
         self._backend = backend
 
     def __call__(self, peer: PeerCredentials, request: dict[str, Any]) -> Reply:
+        if hasattr(self._backend, "permits_uid") and not self._backend.permits_uid(peer.uid):
+            return False, "uid_no_aislado", None
         action = request.get("action")
         if "op" in request or (type(action) is str and action in RESERVED_ACTIONS):
             return False, "operacion_administrativa_prohibida", None
@@ -547,7 +571,42 @@ class GuardianService:
             self._release()
             raise
 
+    def _audit_request(self, uid, request, decision, admin):
+        audit = getattr(self._backend, "audit", None)
+        if audit is None:
+            return
+
+        def label(value):
+            if (isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_./:-]{1,256}", value)
+                    and not SECRET.search(value.encode())):
+                return value
+            return None
+
+        mid = label(request.get("mandate_id"))
+        action = label(request.get("op" if admin else "action"))
+        allowed = ADMIN_OPS if admin else self._backend.supported_actions | {STATUS_ACTION}
+        scope = request.get("scope" if admin else "target")
+        if admin and action in ("revoke_uid", "revoke_mandate") and mid:
+            try:
+                scope = self.engine.admin_status(mid)["scope"]
+            except KeyError:
+                scope = None
+        scope = scope if isinstance(scope, dict) else {}
+        branches = scope.get("branches")
+        branch = branches[0] if isinstance(branches, list) and branches else None
+        event = dict(phase="decision", time=time.time(), uid=uid, mandate=mid,
+                     action=action if action in allowed else None, repo=label(scope.get("repo")),
+                     branch=label(branch), result=decision)
+        if admin and action == "revoke_uid" and type(request.get("uid")) is int:
+            event["target_uid"] = request["uid"]
+        if admin and action == "grant" and isinstance(request.get("uid_grants"), dict):
+            event["target_uids"] = [int(k) for k in request["uid_grants"]
+                                    if re.fullmatch(r"[0-9]{1,10}", k)]
+        audit(event)
+
     def _open(self) -> None:
+        if hasattr(self._backend, "validate_service"):
+            self._backend.validate_service(self._group_clients)
         # Orden obligatorio: directorio privado, flock y solo entonces almacén y sockets.
         private_fd = open_private_dir(self.private_dir, create=self._create_dirs)
         self._resources.append(lambda: os.close(private_fd))
@@ -577,6 +636,7 @@ class GuardianService:
             max_connections=self._max_connections,
             max_per_uid=self._max_per_uid,
             io_timeout=self._io_timeout,
+            audit=self._audit_request,
             peercred_provider=self._client_peercred,
         )
         self._servers.append(clients)
@@ -589,6 +649,7 @@ class GuardianService:
             max_connections=ADMIN_MAX_CONNECTIONS,
             max_per_uid=ADMIN_MAX_CONNECTIONS,
             io_timeout=self._io_timeout,
+            audit=self._audit_request,
             peercred_provider=get_peer_credentials,  # Nunca sustituible.
             only_uid=self.admin_uid,
         )
@@ -599,7 +660,7 @@ class GuardianService:
     def is_alive(self) -> bool:
         return bool(self._servers) and all(server.is_alive() for server in self._servers)
 
-    def stop(self, grace: float = 5.0) -> bool:
+    def stop(self, grace: float = 10.0) -> bool:
         """Detiene ambos canales. Si un backend no termina, conserva el bloqueo y da False.
 
         Liberarlo con un despacho en curso permitiría a otra instancia solaparse con él.

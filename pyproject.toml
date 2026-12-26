@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gh-guardian"
+dynamic = ["version"]
+description = "Acceso local por mandato a una GitHub App en Linux"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+gh-guardian = "gh_guardian.guardian_cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "gh_guardian.VERSION"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
